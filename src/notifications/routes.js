@@ -69,6 +69,7 @@ notificationsRouter.delete('/devices', async (req, res, next) => {
 });
 
 // ---------------------------------------------------------------- ubicación (RF12 + RNF5)
+const round3 = (x) => Math.round(x * 1000) / 1000;
 const locationSchema = z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) }).strict();
 
 /**
@@ -84,7 +85,9 @@ notificationsRouter.put('/location', async (req, res, next) => {
       { _id: req.auth.userId, locationConsent: true },
       {
         $set: {
-          location: { type: 'Point', coordinates: [parsed.data.lng, parsed.data.lat] },
+          // Se guarda redondeada a 3 decimales (unos 110 m): basta para el radio de cercanía (3 km) y no
+          // retiene la posición exacta de la persona (minimización de datos, Ley 1581).
+          location: { type: 'Point', coordinates: [round3(parsed.data.lng), round3(parsed.data.lat)] },
           locationUpdatedAt: new Date(),
         },
       },
