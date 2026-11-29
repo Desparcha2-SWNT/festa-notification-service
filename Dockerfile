@@ -2,17 +2,17 @@
 # Build:  docker build --build-context contracts=../festa-infra/contracts -t festa-notification-service .
 # (docker compose en festa-infra ya pasa el contexto "contracts").
 
-FROM node:20-alpine AS build
+FROM node:22-alpine AS build
 WORKDIR /build
 COPY package.json package-lock.json ./
-RUN --mount=type=cache,target=/root/.npm npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
 COPY . .
 COPY --from=contracts . /contracts
 # Las pruebas (incluida la de contrato) corren en el build: si fallan, no hay imagen.
 RUN FESTA_CONTRACTS_DIR=/contracts npm test
 RUN npm prune --omit=dev
 
-FROM node:20-alpine
+FROM node:22-alpine
 RUN addgroup -S festa && adduser -S festa -G festa
 WORKDIR /app
 COPY --from=build /build/node_modules ./node_modules
