@@ -1,3 +1,4 @@
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { getDb } from '../db/mongo.js';
 import { config } from '../config.js';
 import { logger } from '../logger.js';
@@ -51,8 +52,9 @@ async function handle(channel, msg, registry, db = undefined) {
   }
 
   const expectedExchange = registry.getExpectedExchange(envelope.eventType);
-  if (expectedExchange && msg.fields.exchange !== expectedExchange) {
-    logger.error({ expectedExchange, actual: msg.fields.exchange }, 'llegó por un exchange distinto al de su esquema, va directo a la DLQ');
+  const origin = originExchange(msg);
+  if (expectedExchange && origin !== expectedExchange) {
+    logger.error({ expectedExchange, actual: origin }, 'llegó por un exchange distinto al de su esquema, va directo a la DLQ');
     return channel.nack(msg, false, false);
   }
 
@@ -104,7 +106,17 @@ async function handleFailure(channel, msg, envelope, err) {
       channel.sendToQueue(
         RETRY_QUEUE,
         msg.content,
-        { ...msg.properties, headers: { ...msg.properties.headers, 'x-retry-count': retryCount + 1 } },
+        {
+          ...msg.properties,
+          headers: {
+            ...msg.properties.headers,
+            'x-retry-count': retryCount + 1,
+            // La cola de reintento devuelve el mensaje por el exchange por defecto (fields.exchange vacío):
+            // el origen viaja firmado para que la comprobación del exchange lo siga aceptando.
+            'x-origin-exchange': originExchange(msg),
+            'x-origin-signature': signOrigin(originExchange(msg), msg.content),
+          },
+        },
         (publishErr) => (publishErr ? reject(publishErr) : resolve()),
       );
     });
@@ -115,4 +127,29 @@ async function handleFailure(channel, msg, envelope, err) {
 }
 
 // Export solo para pruebas.
-export const _internal = { handle, handleFailure };
+/** Firma del origen de un reintento, atada al contenido exacto del mensaje (no se puede pasar a otro). */
+function signOrigin(origin, content) {
+  const digest = createHash('sha256').update(content).digest('hex');
+  return createHmac('sha256', config.inboxRetryKey).update(`${origin}\n${digest}`).digest('hex');
+}
+
+/**
+ * Exchange por el que llegó el mensaje originalmente. Un reintento vuelve a la inbox desde la cola de reintento
+ * (dead-letter por el exchange por defecto, así que `fields.exchange` llega vacío): su origen va en
+ * `x-origin-exchange`, firmado por este servicio en `x-origin-signature`. Un mensaje metido en la inbox por el
+ * exchange por defecto (el permiso amq.default de cualquier servicio lo permite) no trae una firma válida: cuenta
+ * como vacío y va a la DLQ.
+ */
+function originExchange(msg) {
+  const exchange = msg.fields?.exchange ?? '';
+  if (exchange !== '') return exchange;
+  const headers = msg.properties?.headers ?? {};
+  const origin = headers['x-origin-exchange'];
+  const signature = headers['x-origin-signature'];
+  if (typeof origin !== 'string' || typeof signature !== 'string') return '';
+  const expected = Buffer.from(signOrigin(origin, msg.content), 'hex');
+  const given = Buffer.from(signature, 'hex');
+  return given.length === expected.length && timingSafeEqual(given, expected) ? origin : '';
+}
+
+export const _internal = { handle, handleFailure, originExchange };
