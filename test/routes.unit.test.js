@@ -117,11 +117,12 @@ describe('dispositivos', () => {
 
 describe('ubicación', () => {
   it('guarda el punto GeoJSON solo con consentimiento (RNF5)', async () => {
-    const r = await request(app).put('/notifications/location').set(auth()).send({ lat: 4.78, lng: -74.04 });
+    const r = await request(app).put('/notifications/location').set(auth()).send({ lat: 4.781234, lng: -74.041987 });
     expect(r.status).toBe(204);
     const [filter, update] = s.cols.users.updateOne.mock.calls[0];
     expect(filter).toEqual({ _id: USER, locationConsent: true });
-    expect(update.$set.location).toEqual({ type: 'Point', coordinates: [-74.04, 4.78] });
+    // Redondeada a 3 decimales (unos 110 m): no se guarda la posición exacta.
+    expect(update.$set.location).toEqual({ type: 'Point', coordinates: [-74.042, 4.781] });
 
     s.cols.users.updateOne.mockResolvedValue({ matchedCount: 0 });
     const denied = await request(app).put('/notifications/location').set(auth()).send({ lat: 4.78, lng: -74.04 });
