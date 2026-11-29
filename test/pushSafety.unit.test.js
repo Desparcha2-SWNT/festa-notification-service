@@ -16,7 +16,7 @@ describe('plain (texto del push)', () => {
   });
 
   it('quita saltos de línea y caracteres de control o de dirección (RLO)', () => {
-    expect(plain('Café‮ La Escuela\nnoche\u0007')).toBe('Café La Escuela noche');
+    expect(plain('Café\u202E La Escuela\nnoche\u0007')).toBe('Café La Escuela noche');
   });
 
   it('conserva el texto normal: horas, nombres y acentos', () => {
