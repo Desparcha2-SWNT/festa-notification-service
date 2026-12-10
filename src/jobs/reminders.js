@@ -1,6 +1,7 @@
 import { getDb } from '../db/mongo.js';
 import { logger } from '../logger.js';
 import { formatDate, notifyUsers } from '../notifications/notifier.js';
+import { plain } from '../messaging/handlers.js';
 
 // Tiempo que una réplica conserva el recordatorio mientras lo envía. Si muere, otra lo retoma al vencer.
 const LEASE_MS = 5 * 60_000;
@@ -32,7 +33,7 @@ export async function sendDueReminders(db = getDb(), now = new Date()) {
     try {
       const result = await notifyUsers(
         [r.userId],
-        { kind: 'reminder', title: `Hoy: ${r.title}`, body: `Empieza a las ${formatDate(r.startsAt)}. No olvides tu QR.`, eventId: r.eventId },
+        { kind: 'reminder', title: `Hoy: ${plain(r.title)}`, body: `Empieza a las ${formatDate(r.startsAt)}. No olvides tu QR.`, eventId: r.eventId },
         { dedupeKey: `reminder:${r._id}:${r.startsAt.toISOString()}` },
         db,
       );
