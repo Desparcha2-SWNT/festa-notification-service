@@ -19,26 +19,66 @@ export function plain(text, max = 80) {
   return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
 }
 
-/** De `userIds`, los que aún no llegan al tope diario de push de cercanía (sin contar este mismo evento). */
-async function underNearbyCap(db, userIds, eventId) {
-  if (userIds.length === 0) return [];
-  const since = new Date(Date.now() - 24 * 3600_000);
-  const counts = await db
-    .collection('notifications')
-    .aggregate([
-      { $match: { userId: { $in: userIds }, kind: 'nearby_event', createdAt: { $gte: since }, eventId: { $ne: eventId } } },
-      { $group: { _id: '$userId', n: { $sum: 1 } } },
-    ])
-    .toArray();
-  const full = new Set(counts.filter((c) => c.n >= config.nearbyMaxPerUserPerDay).map((c) => c._id));
-  return userIds.filter((id) => !full.has(id));
+/**
+ * De `userIds`, los que aún tienen cupo de push de cercanía hoy. Reserva el cupo de forma atómica por usuario:
+ * un contador por (usuario, día UTC) que solo sube si está bajo el tope, con una escritura condicional. Así dos
+ * consumidores a la vez no pueden pasar el tope. Un marcador por (usuario, evento) hace que un reenvío del mismo
+ * evento no consuma cupo dos veces.
+ */
+async function reserveNearbyUsers(db, userIds, eventId) {
+  const day = new Date().toISOString().slice(0, 10);
+  const marks = db.collection('nearby_reserved');
+  const quota = db.collection('nearby_quota');
+  const allowed = [];
+  for (const userId of userIds) {
+    const mark = `${userId}|${eventId}`;
+    try {
+      await marks.insertOne({ _id: mark, day, createdAt: new Date() });
+    } catch (err) {
+      if (err.code !== 11000) throw err;
+      allowed.push(userId); // ya reservado en un intento anterior del mismo evento
+      continue;
+    }
+    if (await takeQuotaSlot(quota, `${userId}|${day}`, config.nearbyMaxPerUserPerDay)) {
+      allowed.push(userId);
+    } else {
+      await marks.deleteOne({ _id: mark }); // sin cupo: no queda marcado, así un reintento puede pedirlo después
+    }
+  }
+  return allowed;
 }
 
-/** Cancela (o reactiva) los recordatorios de unos eventos por una decisión de moderación. */
-const pauseReminders = (db, filter, by) =>
-  db.collection('reminders').updateMany({ ...filter, cancelled: false }, { $set: { cancelled: true, cancelledBy: by } });
-const resumeReminders = (db, filter, by) =>
-  db.collection('reminders').updateMany({ ...filter, cancelledBy: by }, { $set: { cancelled: false }, $unset: { cancelledBy: '' } });
+/** Sube el contador si está bajo el tope. Si el documento aún no existe, lo crea; si la creación choca, reintenta. */
+async function takeQuotaSlot(quota, key, max) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const updated = await quota.findOneAndUpdate({ _id: key, n: { $lt: max } }, { $inc: { n: 1 } }, { returnDocument: 'after' });
+    if (updated) return true;
+    try {
+      await quota.insertOne({ _id: key, n: 1 });
+      return true;
+    } catch (err) {
+      if (err.code !== 11000) throw err; // ya existe y está en el tope, o lo creó otro consumidor: se reintenta
+    }
+  }
+  return false;
+}
+
+// Cada evento guarda la lista de causas por las que sus recordatorios están pausados (pauses): 'moderation'
+// (ocultado), 'organizer_suspended' o 'event' (cancelado). Un recordatorio se envía solo si no tiene causas.
+// Así reactivar una causa no reactiva un recordatorio que sigue pausado por otra.
+async function pauseEvents(db, eventIds, cause) {
+  for (const eventId of eventIds) {
+    await db.collection('events').updateOne({ _id: eventId }, { $addToSet: { pauses: cause } }, { upsert: true });
+  }
+  await db.collection('reminders').updateMany({ eventId: { $in: eventIds } }, { $addToSet: { pauses: cause }, $set: { cancelled: true } });
+}
+async function resumeEvents(db, eventIds, cause) {
+  await db.collection('events').updateMany({ _id: { $in: eventIds }, pauses: cause }, { $pull: { pauses: cause } });
+  await db.collection('reminders').updateMany({ eventId: { $in: eventIds }, pauses: cause }, { $pull: { pauses: cause } });
+  await db
+    .collection('reminders')
+    .updateMany({ eventId: { $in: eventIds }, pauses: { $exists: true, $size: 0 } }, { $set: { cancelled: false }, $unset: { pauses: '' } });
+}
 async function eventIdsOf(db, organizerId) {
   return (await db.collection('events').find({ organizerId }, { projection: { _id: 1 } }).toArray()).map((ev) => ev._id);
 }
@@ -63,9 +103,11 @@ async function attendeesOf(db, eventId) {
 /** Programa (o reprograma) el recordatorio de una asistencia. */
 async function scheduleReminder(db, { attendanceId, userId, eventId, title, startsAt }) {
   const sendAt = new Date(new Date(startsAt).getTime() - config.reminderHoursBefore * 3600_000);
+  // Un recordatorio nuevo hereda las causas de pausa del evento (p. ej. ocultado por moderación): no se reactiva.
+  const pauses = (await db.collection('events').findOne({ _id: eventId }, { projection: { pauses: 1 } }))?.pauses ?? [];
   await db.collection('reminders').updateOne(
     { _id: attendanceId },
-    { $set: { userId, eventId, title, startsAt: new Date(startsAt), sendAt, sentAt: null, cancelled: false } },
+    { $set: { userId, eventId, title, startsAt: new Date(startsAt), sendAt, sentAt: null, cancelled: pauses.length > 0, pauses } },
     { upsert: true },
   );
 }
@@ -97,16 +139,16 @@ export const handlers = {
   // recordatorios hasta que lo reactiven.
   'moderation.user_suspended': async (d, e, db) => {
     await upsertUser(db, d.userId, { suspended: true });
-    await pauseReminders(db, { eventId: { $in: await eventIdsOf(db, d.userId) } }, 'organizer_suspended');
+    await pauseEvents(db, await eventIdsOf(db, d.userId), 'organizer_suspended');
   },
   'moderation.user_reinstated': async (d, e, db) => {
     await upsertUser(db, d.userId, { suspended: false });
-    await resumeReminders(db, { eventId: { $in: await eventIdsOf(db, d.userId) } }, 'organizer_suspended');
+    await resumeEvents(db, await eventIdsOf(db, d.userId), 'organizer_suspended');
   },
 
   // RF14: un evento oculto por moderación no sigue mandando recordatorios; al restaurarlo vuelven.
-  'moderation.event_hidden': (d, e, db) => pauseReminders(db, { eventId: d.eventId }, 'moderation'),
-  'moderation.event_restored': (d, e, db) => resumeReminders(db, { eventId: d.eventId }, 'moderation'),
+  'moderation.event_hidden': (d, e, db) => pauseEvents(db, [d.eventId], 'moderation'),
+  'moderation.event_restored': (d, e, db) => resumeEvents(db, [d.eventId], 'moderation'),
 
   // ---------------------------------------------------------------- comercios (RF3)
   'merchant.submitted': async (d, e, db) =>
@@ -186,7 +228,7 @@ export const handlers = {
       .toArray();
 
     await notifyUsers(
-      await underNearbyCap(db, nearby.map((u) => u._id), d.eventId),
+      await reserveNearbyUsers(db, nearby.map((u) => u._id), d.eventId),
       {
         kind: 'nearby_event',
         title: d.isLive ? `🔥 Parche en vivo cerca: ${plain(d.title)}` : `Nuevo plan cerca de ti: ${plain(d.title)}`,
@@ -204,7 +246,7 @@ export const handlers = {
     await db.collection('events').updateOne({ _id: d.eventId }, { $set: { title: d.title, startsAt: new Date(d.startsAt) } }, { upsert: true });
     const reminders = await db.collection('reminders').find({ eventId: d.eventId, cancelled: false }).toArray();
     for (const r of reminders) {
-      await scheduleReminder(db, { attendanceId: r._id, userId: r.userId, eventId: d.eventId, title: d.title, startsAt: d.startsAt });
+      await scheduleReminder(db, { attendanceId: r._id, userId: r.userId, eventId: d.eventId, title: plain(d.title), startsAt: d.startsAt });
     }
     await notifyUsers(
       attendees,
@@ -217,7 +259,7 @@ export const handlers = {
   'event.cancelled': async (d, e, db) => {
     const attendees = await attendeesOf(db, d.eventId);
     // cancelledBy: 'event' para que restaurar una decisión de moderación no reactive un evento cancelado.
-    await db.collection('reminders').updateMany({ eventId: d.eventId }, { $set: { cancelled: true, cancelledBy: 'event' } });
+    await pauseEvents(db, [d.eventId], 'event');
     await notifyUsers(
       attendees,
       { kind: 'event_cancelled', title: `Se canceló ${plain(d.title)}`, body: plain(d.reason, 160), eventId: d.eventId },
@@ -233,13 +275,13 @@ export const handlers = {
       { $set: { eventId: d.eventId, userId: d.userId } },
       { upsert: true },
     );
-    await scheduleReminder(db, { attendanceId: d.attendanceId, userId: d.userId, eventId: d.eventId, title: d.eventTitle, startsAt: d.eventStartsAt });
+    await scheduleReminder(db, { attendanceId: d.attendanceId, userId: d.userId, eventId: d.eventId, title: plain(d.eventTitle), startsAt: d.eventStartsAt });
     const tickets = d.passIds.length;
     await notifyUsers(
       [d.userId],
       {
         kind: d.source === 'ticket' ? 'ticket' : 'other',
-        title: d.source === 'ticket' ? `Tus boletas para ${d.eventTitle}` : `¡Vas a ${d.eventTitle}!`,
+        title: d.source === 'ticket' ? `Tus boletas para ${plain(d.eventTitle)}` : `¡Vas a ${plain(d.eventTitle)}!`,
         body:
           d.source === 'ticket'
             ? `Tienes ${tickets} ${tickets === 1 ? 'boleta' : 'boletas'} con QR. Muéstralas en la entrada.`
