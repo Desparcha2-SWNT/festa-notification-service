@@ -22,8 +22,9 @@ const event = {
   organizerId: 'org1',
   title: 'Concierto',
   category: 'musical',
-  startsAt: '2026-12-01T19:00:00Z',
-  endsAt: '2026-12-01T22:00:00Z',
+  // Fechas relativas a hoy: con una fecha fija el evento ya habría terminado y el handler no buscaría cercanos.
+  startsAt: new Date(Date.now() + 3600_000).toISOString(),
+  endsAt: new Date(Date.now() + 7200_000).toISOString(),
   status: 'published',
   isLive: false,
   venue: { name: 'Auditorio', location: { lat: 4.6, lng: -74.07 } },

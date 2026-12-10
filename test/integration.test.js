@@ -47,7 +47,7 @@ describe.skipIf(!MONGO)('notification-service con MongoDB', () => {
     await mongo?.closeMongo();
   });
   beforeEach(async () => {
-    for (const c of ['users', 'notifications', 'outbox', 'reminders', 'attendees', 'events']) await db.collection(c).deleteMany({});
+    for (const c of ['users', 'notifications', 'outbox', 'reminders', 'attendees', 'events', 'nearby_quota', 'nearby_reserved']) await db.collection(c).deleteMany({});
     push.sendPush.mockReset().mockResolvedValue({ sent: 1, failed: 0, invalidTokens: [] });
   });
 
@@ -187,6 +187,33 @@ describe.skipIf(!MONGO)('notification-service con MongoDB', () => {
     expect(await reminders()).toBe(0);
   });
 
+  it('cupo de cercanía: publicaciones simultáneas no pasan el tope diario', async () => {
+    await nearbyUser();
+    const { config } = await import('../src/config.js');
+    const { randomUUID } = await import('node:crypto');
+    const ids = Array.from({ length: config.nearbyMaxPerUserPerDay + 4 }, () => randomUUID());
+    await Promise.all(ids.map((id) => handlers['event.published'](publishedNear(id), env('event.published'), db)));
+    expect(await db.collection('notifications').countDocuments({ kind: 'nearby_event', userId: USER })).toBe(config.nearbyMaxPerUserPerDay);
+  });
+
+  it('RF14: un evento oculto sigue pausado al reinstalar a su organizador y al confirmar asistencia después', async () => {
+    await confirmFor('a-hid-susp');
+    await handlers['moderation.event_hidden']({ eventId: EVENT_ID, reason: 'fraude', decidedBy: ADMIN, decidedAt: new Date().toISOString() }, env('moderation.event_hidden'), db);
+    await handlers['moderation.user_suspended']({ userId: ORGANIZER, reason: 'fraude', decidedBy: ADMIN, decidedAt: new Date().toISOString() }, env('moderation.user_suspended'), db);
+    await handlers['moderation.user_reinstated']({ userId: ORGANIZER, decidedBy: ADMIN, decidedAt: new Date().toISOString() }, env('moderation.user_reinstated'), db);
+    expect(await sendDueReminders(db)).toBe(0);
+
+    // Una confirmación nueva sobre el evento oculto no crea un recordatorio activo.
+    await handlers['attendance.confirmed'](
+      { attendanceId: 'a-late', eventId: EVENT_ID, eventTitle: 'Jazz', eventStartsAt: new Date(Date.now() + 3600_000).toISOString(), userId: USER, source: 'rsvp', passIds: ['p2'], attendeeCount: 2, confirmedAt: new Date().toISOString() },
+      env('attendance.confirmed'),
+      db,
+    );
+    expect(await sendDueReminders(db)).toBe(0);
+
+    await handlers['moderation.event_restored']({ eventId: EVENT_ID, decidedBy: ADMIN, decidedAt: new Date().toISOString() }, env('moderation.event_restored'), db);
+    expect(await sendDueReminders(db)).toBeGreaterThan(0);
+  });
   describe('API', () => {
     const token = jwt.sign({ role: 'user' }, jwtPrivateKeyPem, { algorithm: 'RS256', issuer: process.env.JWT_ISSUER, subject: USER, expiresIn: '5m' });
     const auth = (r) => r.set('Authorization', `Bearer ${token}`);

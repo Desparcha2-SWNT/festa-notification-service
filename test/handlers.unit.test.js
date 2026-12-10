@@ -29,6 +29,14 @@ function fakeDb({ attendees = [], reminders = [], event = null, nearby = [] } = 
       return {};
     }),
     findOne: vi.fn(async () => event),
+    insertOne: vi.fn(async (...a) => {
+      calls.push([name, 'insertOne', ...a]);
+      return {};
+    }),
+    findOneAndUpdate: vi.fn(async (...a) => {
+      calls.push([name, 'findOneAndUpdate', ...a]);
+      return { _id: 'cupo' }; // hay cupo
+    }),
     aggregate: vi.fn(() => ({ toArray: async () => [] })),
     find: vi.fn((filter) => {
       calls.push([name, 'find', filter]);
@@ -162,8 +170,8 @@ describe('handlers', () => {
     const { db, calls } = fakeDb({ attendees: [{ userId: 'u1' }] });
     await handlers['event.cancelled']({ eventId: 'ev1', title: 'Concierto', reason: 'lluvia' }, env, db);
     const rem = calls.find((c) => c[0] === 'reminders');
-    expect(rem[2]).toEqual({ eventId: 'ev1' });
-    expect(rem[3]).toEqual({ $set: { cancelled: true, cancelledBy: 'event' } });
+    expect(rem[2]).toEqual({ eventId: { $in: ['ev1'] } });
+    expect(rem[3]).toEqual({ $addToSet: { pauses: 'event' }, $set: { cancelled: true } });
     expect(lastMessage()[0]).toEqual(['u1']);
     expect(lastMessage()[1]).toMatchObject({ kind: 'event_cancelled', body: 'lluvia' });
   });
@@ -181,6 +189,14 @@ describe('handlers', () => {
     expect(att[3]).toEqual({ $set: { eventId: 'ev1', userId: 'u1' } });
     const rem = calls.find((c) => c[0] === 'reminders' && c[1] === 'updateOne');
     expect(rem[2]).toEqual({ _id: 'a1' });
+  });
+
+  it('un título con enlace del organizador no llega a ningún push de asistencia', async () => {
+    const { db } = fakeDb();
+    const evil = 'Feria https://phish.example/reclama';
+    await handlers['attendance.confirmed']({ attendanceId: 'a1', eventId: 'ev1', userId: 'u1', eventTitle: evil, eventStartsAt: '2099-01-01T20:00:00Z', source: 'rsvp', passIds: ['p1'] }, env, db);
+    expect(lastMessage()[1].title).not.toMatch(/https?:|phish/);
+    expect(lastMessage()[1].title).toContain('Feria');
   });
 
   it('attendance.cancelled quita al asistente y anula su recordatorio sin notificar', async () => {
